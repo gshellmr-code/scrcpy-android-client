@@ -375,10 +375,10 @@ fun ScrcpyTerminalPane(
                             ev.key == Key.DirectionDown -> {
                                 historyMove(older = false); true
                             }
-                            ev.isCtrlPressed && ev.key == Key.C -> {
+                            ev.nativeKeyEvent.isCtrlPressed && ev.key == Key.C -> {
                                 interrupt(); true
                             }
-                            ev.isCtrlPressed && ev.key == Key.L -> {
+                            ev.nativeKeyEvent.isCtrlPressed && ev.key == Key.L -> {
                                 if (!activeSession.busy) activeSession.lines.clear()
                                 true
                             }
