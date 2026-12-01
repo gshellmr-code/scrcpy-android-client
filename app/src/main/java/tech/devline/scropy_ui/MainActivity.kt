@@ -1,4 +1,4 @@
-package tech.devline.scropy_ui
+﻿package tech.devline.scropy_ui
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -42,6 +42,8 @@ import tech.devline.scropy_ui.adb.AdbConnection
 import tech.devline.scropy_ui.adb.AdbPairing
 import tech.devline.scropy_ui.ui.theme.ScropyTheme
 import tech.devline.scropy_ui.ui.components.*
+import tech.devline.scropy_ui.terminal.ScrcpyTerminalPane
+import tech.devline.scropy_ui.terminal.StreamTarget
 import tech.devline.scropy_ui.terminal.TerminalPane
 import tech.devline.scropy_ui.terminal.rememberTerminalWorkspace
 import java.net.InetSocketAddress
@@ -51,7 +53,10 @@ import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.FilterQuality
@@ -80,7 +85,7 @@ sealed class Screen {
     object ChooseTransport : Screen()
     object WifiConnect : Screen()
     object UsbConnect : Screen()
-    data class ShellTerminal(val conn: AdbConnection, val label: String, val initialTab: Int = 0) : Screen()
+    data class ShellTerminal(val conn: AdbConnection, val label: String, val initialTab: Int = 0, val streamTarget: StreamTarget? = null) : Screen()
 }
 
 // --- Saved-device persistence -------------------------------------------------
@@ -385,7 +390,7 @@ fun AppNavHost(
             prefs = prefs,
             onNewConnection = { push(Screen.ChooseTransport) },
             onLaunchStream = onLaunchStream,
-            onOpenShell = { conn, label -> push(Screen.ShellTerminal(conn, label)) },
+            onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
         )
         Screen.ChooseTransport -> ChooseTransportScreen(
             onBack = ::pop,
@@ -396,20 +401,21 @@ fun AppNavHost(
             prefs = prefs,
             onBack = ::pop,
             onLaunchStream = { host, port -> onLaunchStream(host, port); popToRoot() },
-            onOpenShell = { conn, label -> push(Screen.ShellTerminal(conn, label)) },
-            onOpenFiles = { conn, label -> push(Screen.ShellTerminal(conn, label, initialTab = 1)) },
+            onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
+            onOpenFiles = { conn, label, target -> push(Screen.ShellTerminal(conn, label, initialTab = 1, streamTarget = target)) },
         )
         Screen.UsbConnect -> UsbConnectScreen(
             onBack = ::pop,
             onLaunchUsbStream = { device -> onLaunchUsbStream(device); popToRoot() },
-            onOpenShell = { conn, label -> push(Screen.ShellTerminal(conn, label)) },
-            onOpenFiles = { conn, label -> push(Screen.ShellTerminal(conn, label, initialTab = 1)) },
+            onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
+            onOpenFiles = { conn, label, target -> push(Screen.ShellTerminal(conn, label, initialTab = 1, streamTarget = target)) },
             onRequestUsbPermission = onRequestUsbPermission,
         )
         is Screen.ShellTerminal -> ShellTerminalScreen(
             conn = s.conn,
             label = s.label,
             initialTab = s.initialTab,
+            streamTarget = s.streamTarget,
             onDisconnect = { runCatching { s.conn.close() }; pop() },
         )
     }
@@ -483,7 +489,7 @@ fun DeviceListScreen(
     prefs: android.content.SharedPreferences,
     onNewConnection: () -> Unit,
     onLaunchStream: (host: String, port: Int) -> Unit,
-    onOpenShell: (conn: AdbConnection, label: String) -> Unit,
+    onOpenShell: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -667,7 +673,7 @@ fun DeviceListScreen(
                                                                         devices = loadDevices(prefs)
                                                                     }
                                                                 }
-                                                                connectingId = null; onOpenShell(conn, device.model ?: device.name)
+                                                                connectingId = null; onOpenShell(conn, device.model ?: device.name, StreamTarget.Tcp(device.host, device.port))
                                                             },
                                                             onFailure = { connectingId = null; errorMsg = it.message ?: "Connection failed" },
                                                         )
@@ -778,8 +784,8 @@ fun WifiConnectScreen(
     prefs: android.content.SharedPreferences,
     onBack: () -> Unit,
     onLaunchStream: (host: String, port: Int) -> Unit,
-    onOpenShell: (conn: AdbConnection, label: String) -> Unit,
-    onOpenFiles: (conn: AdbConnection, label: String) -> Unit,
+    onOpenShell: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
+    onOpenFiles: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1063,8 +1069,8 @@ fun WifiConnectScreen(
                                 pendingConn = null
                                 when (action) {
                                     AppAction.STREAM -> { conn.close(); onLaunchStream(host.trim(), port) }
-                                    AppAction.SHELL  -> onOpenShell(conn, model ?: host.trim())
-                                    AppAction.FILES  -> onOpenFiles(conn, model ?: host.trim())
+                                    AppAction.SHELL  -> onOpenShell(conn, model ?: host.trim(), StreamTarget.Tcp(host.trim(), port))
+                                    AppAction.FILES  -> onOpenFiles(conn, model ?: host.trim(), StreamTarget.Tcp(host.trim(), port))
                                 }
                             },
                             onFailure = { e -> connecting = false; status = "X ${e.message}"; showPair = true },
@@ -1149,8 +1155,8 @@ fun WifiConnectScreen(
                                                 pendingConn = null
                                                 when (action) {
                                                     AppAction.STREAM -> { conn.close(); onLaunchStream(host.trim(), adbPort) }
-                                                    AppAction.SHELL  -> onOpenShell(conn, model ?: host.trim())
-                                                    AppAction.FILES  -> onOpenFiles(conn, model ?: host.trim())
+                                                    AppAction.SHELL  -> onOpenShell(conn, model ?: host.trim(), StreamTarget.Tcp(host.trim(), adbPort))
+                                                    AppAction.FILES  -> onOpenFiles(conn, model ?: host.trim(), StreamTarget.Tcp(host.trim(), adbPort))
                                                 }
                                             },
                                             onFailure = { e -> pairing = false; status = "Paired OK, but connect failed: ${e.message}" },
@@ -1180,8 +1186,8 @@ fun WifiConnectScreen(
 fun UsbConnectScreen(
     onBack: () -> Unit,
     onLaunchUsbStream: (device: UsbDevice) -> Unit,
-    onOpenShell: (conn: AdbConnection, label: String) -> Unit,
-    onOpenFiles: (conn: AdbConnection, label: String) -> Unit,
+    onOpenShell: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
+    onOpenFiles: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
     onRequestUsbPermission: (device: UsbDevice, cb: (Boolean) -> Unit) -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -1257,8 +1263,8 @@ fun UsbConnectScreen(
                                                     connectingDevice = null
                                                     when (action) {
                                                         AppAction.STREAM -> { conn.close(); onLaunchUsbStream(device) }
-                                                        AppAction.SHELL  -> onOpenShell(conn, device.productName ?: "USB Device")
-                                                        AppAction.FILES  -> onOpenFiles(conn, device.productName ?: "USB Device")
+                                                        AppAction.SHELL  -> onOpenShell(conn, device.productName ?: "USB Device", StreamTarget.Usb(device))
+                                                        AppAction.FILES  -> onOpenFiles(conn, device.productName ?: "USB Device", StreamTarget.Usb(device))
                                                     }
                                                 },
                                                 onFailure = { e -> connectingDevice = null; status = "X ${e.message}" },
@@ -1286,17 +1292,20 @@ fun UsbConnectScreen(
 
 // --- Screen: Shell Terminal (with Files + Transfers tabs) --------------------
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun ShellTerminalScreen(
     conn: AdbConnection,
     label: String,
     initialTab: Int = 0,
+    streamTarget: StreamTarget? = null,
     onDisconnect: () -> Unit,
 ) {
     val transfers = remember { mutableStateListOf<TransferJob>() }
     val transferScope = rememberCoroutineScope()
-    var selectedTab by remember { mutableStateOf(initialTab) }
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(initialPage = initialTab) { 4 }
+    val selectedTab = pagerState.currentPage
     val terminal = rememberTerminalWorkspace(conn)
 
     Scaffold(
@@ -1312,52 +1321,74 @@ fun ShellTerminalScreen(
     ) { padding ->
         Column(modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
 
-            // ── Tab row ───────────────────────────────────────────────────
+            // ── Tab row (synced with the swipeable pager) ─────────────────
             if (selectedTab != 0 || !WindowInsets.isImeVisible) {
                 TabRow(selectedTabIndex = selectedTab, containerColor = MaterialTheme.colorScheme.surface) {
                     Tab(
                         selected = selectedTab == 0,
-                        onClick  = { selectedTab = 0 },
+                        onClick  = { scope.launch { pagerState.animateScrollToPage(0) } },
                         text     = { Text("Shell", maxLines = 1) },
                     )
                     Tab(
                         selected = selectedTab == 1,
-                        onClick  = { selectedTab = 1 },
+                        onClick  = { scope.launch { pagerState.animateScrollToPage(1) } },
                         text     = { Text("Files", maxLines = 1) },
                     )
                     Tab(
                         selected = selectedTab == 2,
-                        onClick  = { selectedTab = 2 },
+                        onClick  = { scope.launch { pagerState.animateScrollToPage(2) } },
                         text     = {
                             val active = transfers.count { it.status == TransferStatus.RUNNING }
                             Text(if (active > 0) "Transfers ($active)" else "Transfers", maxLines = 1,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                         },
                     )
+                    Tab(
+                        selected = selectedTab == 3,
+                        onClick  = { scope.launch { pagerState.animateScrollToPage(3) } },
+                        text     = { Text("Terminal", maxLines = 1) },
+                    )
                 }
 
             }
 
-            // ── Tab content ───────────────────────────────────────────────
-            when (selectedTab) {
-                0 -> TerminalPane(terminal, Modifier.weight(1f))
+            // ── Tab content (swipe left/right to change tabs) ─────────────
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                beyondViewportPageCount = 3,
+            ) { page ->
+                when (page) {
+                    0 -> TerminalPane(terminal, Modifier.fillMaxSize())
 
-                1 -> {
-                    // Advanced file manager
-                    FileManagerTab(
-                        conn                = conn,
-                        transfers           = transfers,
-                        transferScope       = transferScope,
-                        onSwitchToTransfers = { selectedTab = 2 },
-                    )
-                }
+                    1 -> {
+                        // Advanced file manager
+                        FileManagerTab(
+                            conn                = conn,
+                            transfers           = transfers,
+                            transferScope       = transferScope,
+                            onSwitchToTransfers = { scope.launch { pagerState.animateScrollToPage(2) } },
+                        )
+                    }
 
-                2 -> {
-                    // Transfer history
-                    TransfersPanel(transfers = transfers)
+                    2 -> {
+                        // Transfer history
+                        TransfersPanel(transfers = transfers)
+                    }
+
+                    else -> {
+                        // Termux-style ADB/Scrcpy terminal (multiple sessions)
+                        ScrcpyTerminalPane(
+                            connection        = conn,
+                            streamTarget      = streamTarget,
+                            modifier          = Modifier.fillMaxSize(),
+                            onLastSessionExit = { scope.launch { pagerState.animateScrollToPage(0) } },
+                        )
+                    }
                 }
             }
         }
     }
 }
+
 
