@@ -83,7 +83,7 @@ private fun colorFor(kind: LineKind): Color = when (kind) {
 class TermSession(
     val id: Int,
     context: Context,
-    connection: AdbConnection,
+    connection: AdbConnection?,
     target: StreamTarget?,
 ) {
     val lines = mutableStateListOf<TermLine>().apply { addAll(terminalWelcome()) }
@@ -102,10 +102,13 @@ class TermSession(
  * Pure UI over [TerminalInterpreter]: no real shell, no PTY, no subprocess.
  * Multiple sessions (Termux style), prompt `scrcpy@android$❯`, extra-keys row,
  * command history (Up/Down), Tab completion, Ctrl+C interruption.
+ *
+ * [connection] may be null in the always-available root Terminal tab: the
+ * session then establishes its own target with `adb pair` / `adb connect`.
  */
 @Composable
 fun ScrcpyTerminalPane(
-    connection: AdbConnection,
+    connection: AdbConnection?,
     streamTarget: StreamTarget?,
     modifier: Modifier = Modifier,
     onLastSessionExit: () -> Unit = {},
