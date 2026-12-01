@@ -69,7 +69,10 @@ class SelfPairAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     /** Re-scan the window right now — used when the pairing dialog is already open. */
-    fun captureNow(): SelfPairInfo? = extract(rootInActiveWindow ?: return null)
+    fun captureNow(): SelfPairInfo? {
+        val root = rootInActiveWindow ?: return null
+        return extract(root)
+    }
 
     override fun onDestroy() {
         if (instance === this) instance = null
