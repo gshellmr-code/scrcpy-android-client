@@ -43,6 +43,7 @@ fun terminalWelcome(): List<TermLine> = buildList {
     add(TermLine("Welcome to Scrcpy Terminal!", LineKind.BANNER))
     add(TermLine("Termux-style workspace for ADB & Scrcpy — there is no real shell here.", LineKind.DIM))
     add(TermLine("Commands run through the embedded ADB/Scrcpy interpreter.", LineKind.DIM))
+    add(TermLine("Works with no device attached: 'adb pair' + 'adb connect' set up a target.", LineKind.DIM))
     add(TermLine("", LineKind.NORMAL))
     add(TermLine("Working with ADB:", LineKind.INFO))
     add(TermLine("  adb devices                    list attached devices", LineKind.NORMAL))
@@ -71,7 +72,7 @@ fun terminalWelcome(): List<TermLine> = buildList {
  */
 class TerminalInterpreter(
     private val context: Context,
-    baseConnection: AdbConnection,
+    baseConnection: AdbConnection?,
     private val streamTarget: StreamTarget?,
 ) {
     companion object {
@@ -92,12 +93,19 @@ class TerminalInterpreter(
 
     private val base = baseConnection
 
-    /** Connection used by commands. Starts as the workspace connection. */
-    var connection: AdbConnection = baseConnection
+    /**
+     * Connection used by commands. Starts as the workspace connection, or null in
+     * the always-available (connectionless) root Terminal — there, `adb connect`
+     * establishes the target.
+     */
+    var connection: AdbConnection? = baseConnection
         private set
 
     /** Connection created by `adb connect` (closed with `close()` / `disconnect`). */
     private var owned: AdbConnection? = null
+
+    /** TCP target created by `adb connect`, used by `scrcpy` when no stream target is attached. */
+    private var ownedTarget: StreamTarget.Tcp? = null
 
     /** Per-session command history (oldest first). */
     val history = mutableListOf<String>()
@@ -117,7 +125,12 @@ class TerminalInterpreter(
         cancel()
         owned?.let { c -> runCatching { c.close() } }
         owned = null
+        ownedTarget = null
     }
+
+    /** The live connection, or a friendly error when this session has no target yet. */
+    private fun conn(): AdbConnection =
+        connection ?: throw IOException("no device connection — run 'adb connect <host>:<port>' first")
 
     // ── Entry point ────────────────────────────────────────────────────────
 
@@ -258,8 +271,8 @@ class TerminalInterpreter(
         emit(TermLine("  -h, --help          show this help", LineKind.NORMAL))
         emit(TermLine("", LineKind.NORMAL))
         emit(TermLine("The mirror opens in this app's player view. The connection comes from", LineKind.DIM))
-        emit(TermLine("the active session (Wi-Fi TCP or USB). Audio is enabled; size and fps", LineKind.DIM))
-        emit(TermLine("use the app defaults in this build.", LineKind.DIM))
+        emit(TermLine("the active session (Wi-Fi TCP or USB) or your last 'adb connect'.", LineKind.DIM))
+        emit(TermLine("Audio is enabled; size and fps use the app defaults in this build.", LineKind.DIM))
     }
 
     // ── adb ────────────────────────────────────────────────────────────────
@@ -335,6 +348,7 @@ class TerminalInterpreter(
         owned?.let { runCatching { it.close() } }
         owned = newConn
         connection = newConn
+        ownedTarget = StreamTarget.Tcp(host, port)
         emitOut(emit, "connected to $host:$port")
     }
 
@@ -346,6 +360,7 @@ class TerminalInterpreter(
         }
         runCatching { o.close() }
         owned = null
+        ownedTarget = null
         connection = base
         emitOut(emit, "disconnected")
     }
@@ -376,7 +391,7 @@ class TerminalInterpreter(
             emitDim(emit, "example: adb shell ls /sdcard")
             return
         }
-        val stream = connection.open("shell:$cmd")
+        val stream = conn().open("shell:$cmd")
         readStreamLines(stream, emit, LineKind.NORMAL)
     }
 
@@ -398,7 +413,7 @@ class TerminalInterpreter(
     }
 
     private fun pushFile(file: File, remote: String, emit: (TermLine) -> Unit) {
-        val stream = connection.open("sync:")
+        val stream = conn().open("sync:")
         activeStream = stream
         try {
             val sync = AdbSync(stream.inputStream, stream.outputStream)
@@ -431,7 +446,7 @@ class TerminalInterpreter(
         val dest = if (localArg.startsWith("/")) File(localArg) else File(context.filesDir, localArg)
         dest.parentFile?.mkdirs()
 
-        val stream = connection.open("sync:")
+        val stream = conn().open("sync:")
         activeStream = stream
         try {
             val sync = AdbSync(stream.inputStream, stream.outputStream)
@@ -501,7 +516,7 @@ class TerminalInterpreter(
         }
         emitDim(emit, "--- logcat (Ctrl+C to stop) ---")
         val suffix = if (args.isEmpty()) "" else " " + args.joinToString(" ")
-        val stream = connection.open("shell:logcat$suffix")
+        val stream = conn().open("shell:logcat$suffix")
         readStreamLines(stream, emit, LineKind.NORMAL)
     }
 
@@ -546,24 +561,25 @@ class TerminalInterpreter(
     }
 
     private fun launchStream(emit: (TermLine) -> Unit) {
-        when (val t = streamTarget) {
+        val target = streamTarget ?: ownedTarget
+        when (target) {
             null -> emitErr(
                 emit,
-                "scrcpy: no stream target — open this workspace from a Wi-Fi or USB connection"
+                "scrcpy: no stream target — run 'adb connect <host>:<port>' first (or open a workspace)"
             )
 
             is StreamTarget.Tcp -> {
                 val intent = Intent(context, StreamActivity::class.java)
-                    .putExtra(StreamActivity.EXTRA_HOST, t.host)
-                    .putExtra(StreamActivity.EXTRA_PORT, t.port)
+                    .putExtra(StreamActivity.EXTRA_HOST, target.host)
+                    .putExtra(StreamActivity.EXTRA_PORT, target.port)
                 if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
-                emitInfo(emit, "Starting scrcpy mirror on ${t.host}:${t.port} ...")
+                emitInfo(emit, "Starting scrcpy mirror on ${target.host}:${target.port} ...")
             }
 
             is StreamTarget.Usb -> {
                 val intent = Intent(context, StreamActivity::class.java)
-                    .putExtra(StreamActivity.EXTRA_USB_DEVICE, t.device)
+                    .putExtra(StreamActivity.EXTRA_USB_DEVICE, target.device)
                 if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)
                 emitInfo(emit, "Starting scrcpy mirror over USB ...")
@@ -575,7 +591,7 @@ class TerminalInterpreter(
 
     /** One-shot `adb shell` capture: returns the full output as a string. */
     private fun shellCapture(cmd: String): String {
-        val stream = connection.open("shell:$cmd")
+        val stream = conn().open("shell:$cmd")
         activeStream = stream
         try {
             val buf = ByteArrayOutputStream()
