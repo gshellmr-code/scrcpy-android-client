@@ -209,6 +209,25 @@ suspend fun scanAdbPorts(ip: String): List<Int> = withContext(Dispatchers.IO) {
     open.sorted()
 }
 
+/** Find the first open 5-digit ADB port on [ip] — early-exit (used by self device connection). */
+suspend fun findAdbPort(ip: String): Int? = withContext(Dispatchers.IO) {
+    val found = java.util.concurrent.atomic.AtomicInteger(-1)
+    coroutineScope {
+        (10000..65535).chunked(256).forEach { chunk ->
+            launch {
+                for (port in chunk) {
+                    if (found.get() != -1) return@launch
+                    val ok = runCatching {
+                        Socket().use { s -> s.connect(InetSocketAddress(ip, port), 120) }
+                    }.isSuccess
+                    if (ok && found.compareAndSet(-1, port)) return@launch
+                }
+            }
+        }
+    }
+    found.get().takeIf { it != -1 }
+}
+
 // --- mDNS device discovery ---------------------------------------------------
 
 data class DiscoveredDevice(val name: String, val host: String, val port: Int)
@@ -385,40 +404,119 @@ fun AppNavHost(
 
     BackHandler(enabled = stack.size > 1) { pop() }
 
-    when (val s = current) {
-        Screen.DeviceList -> DeviceListScreen(
+    when {
+        // Root: always-visible swipeable tabs — the Terminal works with NO device attached.
+        stack.size == 1 -> RootTabHost(
             prefs = prefs,
-            onNewConnection = { push(Screen.ChooseTransport) },
             onLaunchStream = onLaunchStream,
+            onNewConnection = { push(Screen.ChooseTransport) },
             onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
         )
-        Screen.ChooseTransport -> ChooseTransportScreen(
-            onBack = ::pop,
-            onWifi = { push(Screen.WifiConnect) },
-            onUsb = { push(Screen.UsbConnect) },
-        )
-        Screen.WifiConnect -> WifiConnectScreen(
-            prefs = prefs,
-            onBack = ::pop,
-            onLaunchStream = { host, port -> onLaunchStream(host, port); popToRoot() },
-            onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
-            onOpenFiles = { conn, label, target -> push(Screen.ShellTerminal(conn, label, initialTab = 1, streamTarget = target)) },
-        )
-        Screen.UsbConnect -> UsbConnectScreen(
-            onBack = ::pop,
-            onLaunchUsbStream = { device -> onLaunchUsbStream(device); popToRoot() },
-            onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
-            onOpenFiles = { conn, label, target -> push(Screen.ShellTerminal(conn, label, initialTab = 1, streamTarget = target)) },
-            onRequestUsbPermission = onRequestUsbPermission,
-        )
-        is Screen.ShellTerminal -> ShellTerminalScreen(
-            conn = s.conn,
-            label = s.label,
-            initialTab = s.initialTab,
-            streamTarget = s.streamTarget,
-            onDisconnect = { runCatching { s.conn.close() }; pop() },
-        )
+
+        else -> when (val s = current) {
+            Screen.DeviceList -> DeviceListScreen(
+                prefs = prefs,
+                onNewConnection = { push(Screen.ChooseTransport) },
+                onLaunchStream = onLaunchStream,
+                onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
+            )
+            Screen.ChooseTransport -> ChooseTransportScreen(
+                onBack = ::pop,
+                onWifi = { push(Screen.WifiConnect) },
+                onUsb = { push(Screen.UsbConnect) },
+            )
+            Screen.WifiConnect -> WifiConnectScreen(
+                prefs = prefs,
+                onBack = ::pop,
+                onLaunchStream = { host, port -> onLaunchStream(host, port); popToRoot() },
+                onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
+                onOpenFiles = { conn, label, target -> push(Screen.ShellTerminal(conn, label, initialTab = 1, streamTarget = target)) },
+            )
+            Screen.UsbConnect -> UsbConnectScreen(
+                onBack = ::pop,
+                onLaunchUsbStream = { device -> onLaunchUsbStream(device); popToRoot() },
+                onOpenShell = { conn, label, target -> push(Screen.ShellTerminal(conn, label, streamTarget = target)) },
+                onOpenFiles = { conn, label, target -> push(Screen.ShellTerminal(conn, label, initialTab = 1, streamTarget = target)) },
+                onRequestUsbPermission = onRequestUsbPermission,
+            )
+            is Screen.ShellTerminal -> ShellTerminalScreen(
+                conn = s.conn,
+                label = s.label,
+                initialTab = s.initialTab,
+                streamTarget = s.streamTarget,
+                onDisconnect = { runCatching { s.conn.close() }; pop() },
+            )
+        }
     }
+}
+
+// --- Root tab host: Devices | Terminal (always available) ---------------------
+
+/**
+ * App root: two swipeable top-level tabs — **Devices** and **Terminal**.
+ *
+ * The Terminal is permanently reachable (connected or not), so the app also works
+ * as a host/debugger: from that tab, `adb pair` / `adb connect` / `scrcpy` can
+ * target any device, including this one (self device connection).
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun RootTabHost(
+    prefs: android.content.SharedPreferences,
+    onLaunchStream: (host: String, port: Int) -> Unit,
+    onNewConnection: () -> Unit,
+    onOpenShell: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState { 2 }
+    val selected = pagerState.currentPage
+
+    // Back on the Terminal tab returns to Devices; on Devices the system handles back.
+    BackHandler(enabled = selected == 1) {
+        scope.launch { pagerState.animateScrollToPage(0) }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = selected, containerColor = MaterialTheme.colorScheme.surface) {
+            Tab(
+                selected = selected == 0,
+                onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
+                text = { Text("Devices", maxLines = 1) },
+            )
+            Tab(
+                selected = selected == 1,
+                onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
+                text = { Text("Terminal", maxLines = 1) },
+            )
+        }
+
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            beyondViewportPageCount = 1,
+        ) { page ->
+            when (page) {
+                0 -> DeviceListScreen(
+                    prefs = prefs,
+                    onNewConnection = onNewConnection,
+                    onLaunchStream = onLaunchStream,
+                    onOpenShell = onOpenShell,
+                    embedded = true,
+                )
+                else -> RootTerminalPage()
+            }
+        }
+    }
+}
+
+/** The always-visible Terminal: no connection attached — commands create their own target. */
+@Composable
+fun RootTerminalPage() {
+    ScrcpyTerminalPane(
+        connection = null,
+        streamTarget = null,
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable
@@ -490,6 +588,7 @@ fun DeviceListScreen(
     onNewConnection: () -> Unit,
     onLaunchStream: (host: String, port: Int) -> Unit,
     onOpenShell: (conn: AdbConnection, label: String, target: StreamTarget?) -> Unit,
+    embedded: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -502,7 +601,8 @@ fun DeviceListScreen(
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
-            ConsoleTopBar("Devices", "ANDROID DEVELOPER CONSOLE", actions = {
+            // Inside the root tab host the tab row above already labels the screen.
+            if (!embedded) ConsoleTopBar("Devices", "ANDROID DEVELOPER CONSOLE", actions = {
                 IconButton(onClick = { showInfoDialog = true }) { SvgIcon("info", "About Scrcpy") }
                 IconButton(onClick = onNewConnection) { SvgIcon("plus", "New connection") }
             })
@@ -545,6 +645,9 @@ fun DeviceListScreen(
                                 ConsoleSectionLabel("SAVED DEVICES")
                                 Text("${devices.size} ready to reconnect", style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (embedded) {
+                                IconButton(onClick = { showInfoDialog = true }) { SvgIcon("info", "About Scrcpy") }
                             }
                             FilledTonalButton(onClick = onNewConnection) { ActionLabel("plus", "Connect device") }
                         }
@@ -811,6 +914,88 @@ fun WifiConnectScreen(
     var discovering by remember { mutableStateOf(false) }
     val nsdManager = remember(ctx) { ctx.getSystemService(android.content.Context.NSD_SERVICE) as android.net.nsd.NsdManager }
     val nsdListenerRef = remember { mutableStateOf<android.net.nsd.NsdManager.DiscoveryListener?>(null) }
+
+    // ── Self device connection (accessibility-based, host → itself) ──────────
+    var selfBusy by remember { mutableStateOf(false) }
+    var selfWaiting by remember { mutableStateOf(false) }
+    var selfStatus by remember { mutableStateOf<String?>(null) }
+
+    fun finishSelf(conn: AdbConnection, selfHost: String, selfPort: Int) {
+        selfBusy = false
+        selfWaiting = false
+        host = selfHost
+        adbPortStr = selfPort.toString()
+        pendingConn = conn
+        scope.launch {
+            selfStatus = "Getting device info..."
+            val deviceId = UUID.randomUUID().toString()
+            val baseDevice = SavedDevice(deviceId, "This device", selfHost, selfPort)
+            upsertDevice(prefs, baseDevice)
+            val (model, ver, screenshot) = fetchDeviceMetadata(conn, ctx, deviceId)
+            val label = model ?: "This device"
+            upsertDevice(prefs, baseDevice.copy(
+                name = label, model = model, androidVersion = ver, screenshotPath = screenshot,
+            ))
+            pendingConn = null
+            selfStatus = "Connected to this device ($selfHost:$selfPort)"
+            when (action) {
+                AppAction.STREAM -> { conn.close(); onLaunchStream(selfHost, selfPort) }
+                AppAction.SHELL  -> onOpenShell(conn, label, StreamTarget.Tcp(selfHost, selfPort))
+                AppAction.FILES  -> onOpenFiles(conn, label, StreamTarget.Tcp(selfHost, selfPort))
+            }
+        }
+    }
+
+    /** Pair with the captured dialog code (if any), then locate this device's adbd port and connect. */
+    fun startSelfConnect(captured: SelfPairInfo?) {
+        if (selfBusy) return
+        selfBusy = true
+        selfWaiting = false
+        scope.launch {
+            if (captured != null) {
+                val pairHosts = listOfNotNull(captured.host, getLocalIpInfo(), "127.0.0.1").distinct()
+                val (priv, pub) = AdbAuthHelper.getOrCreateKeys(ctx as ComponentActivity)
+                var paired = false
+                var lastErr: Throwable? = null
+                for (ph in pairHosts) {
+                    selfStatus = "Pairing with $ph:${captured.pairPort} ..."
+                    val r = runCatching { AdbPairing.pair(ph, captured.pairPort, captured.code, priv, pub) }
+                    if (r.isSuccess) { paired = true; break } else lastErr = r.exceptionOrNull()
+                }
+                if (!paired) {
+                    selfBusy = false
+                    selfStatus = "X Pairing failed: ${lastErr?.message ?: "unknown error"}"
+                    return@launch
+                }
+                selfStatus = "Paired. Searching this device for its ADB port..."
+            }
+
+            var conn: AdbConnection? = null
+            var usedHost: String? = null
+            var usedPort = -1
+            for (candidate in listOfNotNull("127.0.0.1", getLocalIpInfo(), captured?.host).distinct()) {
+                selfStatus = "Searching for an open ADB port on $candidate ..."
+                val port = findAdbPort(candidate) ?: continue
+                val c = runCatching { AdbConnection.connectTcp(ctx as ComponentActivity, candidate, port) }.getOrNull()
+                if (c != null) { conn = c; usedHost = candidate; usedPort = port; break }
+            }
+            val live = conn
+            val lh = usedHost
+            if (live == null || lh == null) {
+                selfBusy = false
+                selfStatus = "X Could not reach this device. Turn on Wireless debugging and retry."
+                return@launch
+            }
+            finishSelf(live, lh, usedPort)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        // The pairing dialog may already be on screen when the user taps the button.
+        val cb: (SelfPairInfo) -> Unit = { info -> if (selfWaiting && !selfBusy) startSelfConnect(info) }
+        SelfPairAccessibilityService.listener = cb
+        onDispose { if (SelfPairAccessibilityService.listener === cb) SelfPairAccessibilityService.listener = null }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1172,6 +1357,70 @@ fun WifiConnectScreen(
                         if (pairing) { CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
                         if (!pairing) { SvgIcon("check-circle", null); Spacer(Modifier.width(8.dp)) }
                         Text(if (pairing) "Pairing..." else "Pair & connect")
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(12.dp))
+                    ConsoleSectionLabel("SELF DEVICE CONNECTION")
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Pair this host with THIS device automatically. The accessibility service reads the pairing code from the system dialog (Shizuku-style), then the host connects to itself — no typing needed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedButton(
+                        onClick = {
+                            focus.clearFocus()
+                            val svc = SelfPairAccessibilityService.instance
+                            if (svc == null) {
+                                selfStatus = "Enable \"Scrcpy Self Pair\" first: Settings > Accessibility > Scrcpy Self Pair."
+                                runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                                return@OutlinedButton
+                            }
+                            val fresh = svc.captureNow()
+                            if (fresh != null) {
+                                startSelfConnect(fresh)
+                            } else {
+                                selfWaiting = true
+                                selfStatus = "Waiting for the pairing dialog — open Developer options > Wireless debugging > \"Pair device with pairing code\"."
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !selfBusy && !selfWaiting && !pairing && !connecting,
+                    ) {
+                        if (selfBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                        } else {
+                            SvgIcon("phone", null); Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            when {
+                                selfWaiting -> "Waiting for pairing dialog..."
+                                selfBusy -> "Connecting to this device..."
+                                else -> "Self device connection"
+                            }
+                        )
+                    }
+                    if (selfWaiting) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                selfWaiting = false
+                                selfStatus = null
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) { Text("Cancel") }
+                    }
+                    selfStatus?.let { msg ->
+                        Spacer(Modifier.height(8.dp))
+                        ConsoleNotice(
+                            message = msg.removePrefix("X "),
+                            isError = msg.startsWith("X"),
+                        )
                     }
                 }
             }
